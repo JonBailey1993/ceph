@@ -2213,6 +2213,16 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
       osd->handle_misdirected_op(this, op);
       return;
     }
+    if (!is_primary() &&
+        std::any_of(m->ops.begin(), m->ops.end(), [](const OSDOp &o) {
+          return o.op.op == CEPH_OSD_OP_CALL ||
+                 o.op.op == CEPH_OSD_OP_CHECKSUM;
+        })) {
+      dout(10) << __func__ << ": class call or checksum in a direct read on "
+               << "a non-primary, returning EAGAIN" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
+      return;
+    }
   } else if ((m->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
                                 CEPH_OSD_FLAG_LOCALIZE_READS)) &&
       op->may_read() &&
@@ -6348,7 +6358,8 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
         op.extent.length >= oi.size)
       maybe_crc = oi.data_digest;
 
-    if (ctx->op->ec_direct_read()) {
+    if (ctx->op->ec_direct_read() &&
+        !(op.op == CEPH_OSD_OP_SYNC_READ && is_primary())) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
       if (r == -EIO) {
