@@ -1197,8 +1197,15 @@ bool test_validate_operations(Objecter::Op *op, const pg_pool_t *pi,
  * @param op Operation to prepare
  * @param objecter Objecter instance
  * @param cct CephContext for logging
+ * @param has_primary_ops True if the op contains ops that need the primary
+ * @param chosen_shard The shard to send the op to, if a split has already
+ *        chosen it; otherwise this chooses one
+ * @return false if the op needs the primary but its read is on another
+ *         shard, so the op must be split instead
  */
-void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContext *cct) {
+bool SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter,
+                                CephContext *cct, bool has_primary_ops,
+                                std::optional<shard_id_t> chosen_shard) {
   auto &target = op->target;
   const pg_pool_t *pi = objecter.osdmap->get_pg_pool(target.base_oloc.pool);
   ceph_assert(pi);
@@ -1213,7 +1220,9 @@ void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContex
         o.op.op == CEPH_OSD_OP_READ) {
       raw_shard_id_t raw_shard((o.op.extent.offset) / chunk_size % data_chunk_count);
       shard_id_t shard = pi->get_shard(raw_shard);
-      if (shard != shard_id_t::NO_SHARD) {
+      if (chosen_shard) {
+        shard = *chosen_shard;
+      } else if (shard != shard_id_t::NO_SHARD) {
         std::optional<int> local_zone;
         shard = ECSplitOp::choose_read_shard(
             objecter, cct, target,
@@ -1221,6 +1230,12 @@ void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContex
             local_zone);
       }
       if (shard != shard_id_t::NO_SHARD) {
+        if (has_primary_ops && shard != target.actual_pgid.shard) {
+          ldout(cct, DBG_LVL) << __func__ << " REJECT: shard " << shard
+                              << " is not the primary shard "
+                              << target.actual_pgid.shard << dendl;
+          return false;
+        }
         op->target.flags |= CEPH_OSD_FLAG_EC_DIRECT_READ;
         op->target.flags |= CEPH_OSD_FLAG_FORCE_OSD;
         target.osd = target.acting[(int)shard];
@@ -1231,6 +1246,7 @@ void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContex
     }
   }
   debug_op_summary("reuse_op:", op, cct);
+  return true;
 }
 
 /**
@@ -1307,9 +1323,11 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
   }
 
   if (single_op) {
-    ldout(cct, DBG_LVL) << __func__ <<" reusing original op " << dendl;
-    prepare_single_op(op, objecter, cct);
-    return false;
+    if (prepare_single_op(op, objecter, cct, has_primary_ops)) {
+      ldout(cct, DBG_LVL) << __func__ << " reusing original op " << dendl;
+      return false;
+    }
+    single_op = false;
   }
 
   // STAGE 2: Create split op object (may set abort during construction)
@@ -1373,7 +1391,13 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
   if (split_read->sub_reads.size() <= 1) {
     ldout(cct, DBG_LVL) << __func__ <<" reusing original op - inefficient" << dendl;
     target = saved_target;
-    prepare_single_op(op, objecter, cct);
+    std::optional<shard_id_t> chosen_shard;
+    if (has_primary_ops) {
+      chosen_shard = shard_id_t(split_read->primary_sub_read_key);
+    }
+    bool sent = prepare_single_op(op, objecter, cct, has_primary_ops,
+                                  chosen_shard);
+    ceph_assert(sent);
     split_read->abort = true; // Required for destructor.
     return false;
   }

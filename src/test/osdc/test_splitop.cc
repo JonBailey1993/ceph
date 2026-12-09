@@ -1071,10 +1071,79 @@ TEST_F(TestSplitOpInit, ECSingleChunkLocalizeReadsLocalZone)
 {
   set_client_zone(1);
   auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_LOCALIZE_READS);
-  SplitOp::prepare_single_op(op, *objecter, g_ceph_context);
+  SplitOp::prepare_single_op(op, *objecter, g_ceph_context, false);
   EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
   EXPECT_EQ(4, op->target.osd);
   EXPECT_EQ(shard_id_t(3), op->target.actual_pgid.shard);
+  op->put();
+}
+
+// A single-chunk read in an op that needs the primary goes directly to the
+// shard holding it when that shard is the primary (zone 0).
+TEST_F(TestSplitOpInit, ECSingleChunkWithPrimaryOpsOnPrimary)
+{
+  set_client_zone(0);
+  auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_LOCALIZE_READS);
+  EXPECT_TRUE(SplitOp::prepare_single_op(op, *objecter, g_ceph_context, true));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  EXPECT_EQ(0, op->target.osd);
+  EXPECT_EQ(op->target.acting_primary, op->target.osd);
+  op->put();
+}
+
+// A single-chunk read in an op that needs the primary is not sent to a shard
+// in another zone, so that the op is split instead.
+TEST_F(TestSplitOpInit, ECSingleChunkWithPrimaryOpsNotOnPrimary)
+{
+  set_client_zone(1);
+  auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_LOCALIZE_READS);
+  EXPECT_FALSE(SplitOp::prepare_single_op(op, *objecter, g_ceph_context, true));
+  EXPECT_FALSE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  EXPECT_FALSE(op->target.flags & CEPH_OSD_FLAG_FORCE_OSD);
+  op->put();
+}
+
+// A chosen shard is used as is, rather than choosing a zone.
+TEST_F(TestSplitOpInit, ECSingleChunkChosenShard)
+{
+  for (unsigned seed = 0; seed < 16; seed++) {
+    srand(seed);
+    auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_BALANCE_READS);
+    EXPECT_TRUE(SplitOp::prepare_single_op(op, *objecter, g_ceph_context,
+                                           false, shard_id_t(3)));
+    EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ) << "seed " << seed;
+    EXPECT_EQ(4, op->target.osd) << "seed " << seed;
+    EXPECT_EQ(shard_id_t(3), op->target.actual_pgid.shard) << "seed " << seed;
+    op->put();
+  }
+}
+
+// An op that needs the primary goes directly to the primary when that is the
+// chosen shard, whichever zone BALANCE_READS would have chosen.
+TEST_F(TestSplitOpInit, ECSingleChunkWithPrimaryOpsChosenPrimary)
+{
+  for (unsigned seed = 0; seed < 16; seed++) {
+    srand(seed);
+    auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_BALANCE_READS);
+    EXPECT_TRUE(SplitOp::prepare_single_op(op, *objecter, g_ceph_context,
+                                           true, shard_id_t(0)))
+      << "seed " << seed;
+    EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ) << "seed " << seed;
+    EXPECT_EQ(0, op->target.osd) << "seed " << seed;
+    EXPECT_EQ(op->target.acting_primary, op->target.osd) << "seed " << seed;
+    op->put();
+  }
+}
+
+// An op that needs the primary is not sent to a chosen shard that is not the
+// primary.
+TEST_F(TestSplitOpInit, ECSingleChunkWithPrimaryOpsChosenNotPrimary)
+{
+  auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_BALANCE_READS);
+  EXPECT_FALSE(SplitOp::prepare_single_op(op, *objecter, g_ceph_context,
+                                          true, shard_id_t(3)));
+  EXPECT_FALSE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  EXPECT_FALSE(op->target.flags & CEPH_OSD_FLAG_FORCE_OSD);
   op->put();
 }
 
@@ -1085,7 +1154,7 @@ TEST_F(TestSplitOpInit, ECSingleChunkBalanceReadsUsesEveryZone)
   for (unsigned seed = 0; seed < 16; seed++) {
     srand(seed);
     auto op = make_read_op(ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_BALANCE_READS);
-    SplitOp::prepare_single_op(op, *objecter, g_ceph_context);
+    SplitOp::prepare_single_op(op, *objecter, g_ceph_context, false);
     EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
     zones.insert(zone_of(op->target.osd));
     op->put();
@@ -1100,7 +1169,7 @@ TEST_F(TestSplitOpInit, ECSingleChunkBalanceReadsSkipZoneMissingShard)
     srand(seed);
     auto op = make_read_op(degraded_ec_pool_id, {}, 0, 4096, CEPH_OSD_FLAG_BALANCE_READS);
     op->ops[0].op.extent.offset = 4096;
-    SplitOp::prepare_single_op(op, *objecter, g_ceph_context);
+    SplitOp::prepare_single_op(op, *objecter, g_ceph_context, false);
     EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ) << "seed " << seed;
     EXPECT_EQ(1, op->target.osd) << "seed " << seed;
     op->put();

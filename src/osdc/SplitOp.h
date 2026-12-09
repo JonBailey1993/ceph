@@ -395,8 +395,15 @@ private:
   * @param op Operation to prepare
   * @param objecter Objecter instance
   * @param cct CephContext for logging
+  * @param has_primary_ops True if the op contains ops that need the primary
+  * @param chosen_shard The shard to send the op to, if a split has already
+  *        chosen it; otherwise this chooses one
+  * @return false if the op needs the primary but its read is on another
+  *         shard, so the op must be split instead
   */
- static void prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContext *cct);
+ static bool prepare_single_op(Objecter::Op *op, Objecter &objecter,
+                               CephContext *cct, bool has_primary_ops,
+                               std::optional<shard_id_t> chosen_shard = std::nullopt);
 
  /**
   * @brief Add version tracking to sub-operations for consistency.
