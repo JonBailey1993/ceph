@@ -1276,6 +1276,13 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
 
   // STAGE 1: Cheap validation tests run first before creating split op
   if (!pi) {
+    if (!objecter.get_replica_read_policy_on_objclass() &&
+        std::any_of(op->ops.begin(), op->ops.end(), [](const OSDOp& o) {
+          return o.op.op == CEPH_OSD_OP_CALL;
+        })) {
+      op->target.flags &= ~(CEPH_OSD_FLAG_BALANCE_READS |
+                            CEPH_OSD_FLAG_LOCALIZE_READS);
+    }
     ldout(cct, DBG_LVL) << __func__ <<" REJECT: No Pool" << dendl;
     return false;
   }
