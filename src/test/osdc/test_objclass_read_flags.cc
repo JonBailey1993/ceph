@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <functional>
+
 #include <boost/asio/io_context.hpp>
 
 #include "cls/lock/cls_lock_client.h"
@@ -11,6 +13,7 @@
 #include "librados/AioCompletionImpl.h"
 #include "librados/IoCtxImpl.h"
 #include "librados/RadosClient.h"
+#include "messages/MOSDMap.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 #include "mon/MonClient.h"
@@ -153,6 +156,25 @@ protected:
     ioc.poll();
   }
 
+  void advance_map(const std::function<void(OSDMap::Incremental&)>& change)
+  {
+    auto [epoch, fsid] = objecter->with_osdmap([](const OSDMap& o) {
+      return std::make_pair(o.get_epoch(), o.get_fsid());
+    });
+    OSDMap::Incremental inc(epoch + 1);
+    inc.fsid = fsid;
+    change(inc);
+    auto m = ceph::make_message<MOSDMap>(monc.get_fsid(),
+                                         CEPH_FEATURES_SUPPORTED_DEFAULT);
+    inc.encode(m->incremental_maps[inc.epoch],
+               CEPH_FEATURES_SUPPORTED_DEFAULT | CEPH_FEATURE_RESERVED);
+    // An op left without an OSD makes the Objecter ask for the next map;
+    // wanting it already stops the unconnected MonClient opening a session.
+    monc.sub_want("osdmap", inc.epoch + 1, CEPH_SUBSCRIBE_ONETIME);
+    objecter->handle_osd_map(m.get());
+    poll();
+  }
+
   std::vector<ceph::ref_t<_mosdop::MOSDOp<osdc_opvec>>> sent_to(int osd)
   {
     std::vector<ceph::ref_t<_mosdop::MOSDOp<osdc_opvec>>> ops;
@@ -291,6 +313,55 @@ TEST_P(ObjclassReadFlags, SplittableReadOperationFollowsTheObjclassPolicy)
   reply(osd, 0);
   ASSERT_EQ(0, c->wait_for_complete());
   c->release();
+}
+
+// A call on a pool the client's map does not have yet waits for a map with
+// the pool, and is then sent without going back through SplitOp::create().
+TEST_P(ObjclassReadFlags, ReadOperationOnUnknownPoolFollowsTheObjclassPolicy)
+{
+  static constexpr int64_t new_pool_id = pool_id + 1;
+  librados::IoCtx new_io;
+  librados::IoCtx::from_rados_ioctx_t(
+    new librados::IoCtxImpl(rados.get(), objecter.get(), new_pool_id,
+                            CEPH_NOSNAP),
+    new_io);
+
+  // An op without a pool makes the Objecter ask for the next map; wanting it
+  // already stops the unconnected MonClient opening a session.
+  epoch_t epoch = objecter->with_osdmap(std::mem_fn(&OSDMap::get_epoch));
+  monc.sub_want("osdmap", epoch + 1, CEPH_SUBSCRIBE_ONETIME);
+
+  bufferlist out;
+  librados::ObjectReadOperation op;
+  add_call(&op);
+  auto *c = librados::Rados::aio_create_completion();
+  ASSERT_EQ(0, new_io.aio_operate("obj", c, &op, &out));
+  poll();
+  for (int osd = 0; osd < num_osds; osd++) {
+    ASSERT_TRUE(sent_to(osd).empty()) << "sent to osd." << osd;
+  }
+
+  advance_map([&](OSDMap::Incremental& inc) {
+    pg_pool_t pool;
+    pool.type = pg_pool_t::TYPE_REPLICATED;
+    pool.size = num_osds;
+    pool.min_size = 1;
+    pool.set_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS);
+    pool.set_pg_num(1);
+    pool.set_pgp_num(1);
+    inc.new_pools[new_pool_id] = pool;
+    inc.new_pool_names[new_pool_id] = "new_pool";
+    inc.new_pg_temp[pg_t(0, new_pool_id)] =
+      mempool::osdmap::vector<int32_t>(acting.begin(), acting.end());
+  });
+
+  int osd = expect_call_followed_policy();
+  ASSERT_NE(-1, osd);
+
+  reply(osd, 0);
+  ASSERT_EQ(0, c->wait_for_complete());
+  c->release();
+  new_io.close();
 }
 
 TEST_P(ObjclassReadFlags, ObjecterReadFollowsTheObjclassPolicy)
